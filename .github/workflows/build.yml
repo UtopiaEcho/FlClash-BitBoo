@@ -1,0 +1,243 @@
+name: Build FlClash-BitBoo
+
+on:
+  workflow_dispatch:
+    inputs:
+      flclash_tag:
+        description: 'Upstream FlClash release tag (e.g. v0.9.5)'
+        required: true
+        default: 'v0.9.5'
+      build_targets:
+        description: 'Targets to build'
+        required: true
+        default: 'all'
+        type: choice
+        options:
+          - 'all'
+          - 'windows'
+          - 'android'
+      publish_release:
+        description: 'Publish artifacts to GitHub Release'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build_cores:
+    runs-on: ubuntu-latest
+    outputs:
+      ver: ${{ steps.meta.outputs.ver }}
+      core_ver: ${{ steps.meta.outputs.core_ver }}
+    steps:
+      - name: Checkout FlClash-BitBoo
+        uses: actions/checkout@v4
+
+      - name: Set up Go 1.27.1
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.1'
+
+      - name: Set up Java 17
+        if: inputs.build_targets != 'windows'
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Android NDK r28c
+        if: inputs.build_targets != 'windows'
+        uses: nttld/setup-ndk@v1
+        id: ndk
+        with:
+          ndk-version: r28c
+
+      - name: Clone Upstream FlClash & Clash.Meta Submodule
+        id: meta
+        run: |
+          TAG="${{ inputs.flclash_tag }}"
+          VER="${TAG#v}"
+          echo "ver=$VER" >> "$GITHUB_OUTPUT"
+          git config --global url."https://github.com/".insteadOf "git@github.com:"
+          git clone --depth 1 --branch "$TAG" https://github.com/chen08209/FlClash.git flclash_src
+          cd flclash_src
+          git submodule update --init --depth 1 core/Clash.Meta || {
+            SUB_SHA=$(git ls-tree HEAD core/Clash.Meta | awk '{print $3}')
+            rm -rf core/Clash.Meta
+            git clone https://github.com/chen08209/Clash.Meta.git core/Clash.Meta
+            git -C core/Clash.Meta checkout "$SUB_SHA"
+          }
+          CORE_VER=$(awk -F': ' '/^core_version:/{gsub(/["'\'' ]/,"",$2); print $2}' build_config.yaml)
+          echo "core_ver=${CORE_VER:-v1.19.34}" >> "$GITHUB_OUTPUT"
+          echo "Cloned FlClash $TAG (core_version=${CORE_VER})"
+
+      - name: Apply bpsk-v2 (x-bt-sig) Patch & Run Unit Test
+        run: |
+          cp patch/bitboo_bpsk.go flclash_src/core/Clash.Meta/transport/xhttp/bitboo_bpsk.go
+          cp patch/bitboo_bpsk_test.go flclash_src/core/Clash.Meta/transport/xhttp/bitboo_bpsk_test.go
+          python3 patch/apply_patch.py flclash_src/core/Clash.Meta/transport/xhttp/config.go
+          cd flclash_src/core/Clash.Meta
+          go test -v ./transport/xhttp -run TestBitBooBpskV2
+
+      - name: Build Windows amd64 FlClashCore.exe & Repack Portable Zip
+        if: inputs.build_targets != 'android'
+        run: |
+          TAG="${{ inputs.flclash_tag }}"
+          VER="${{ steps.meta.outputs.ver }}"
+          CORE_VER="${{ steps.meta.outputs.core_ver }}"
+          mkdir -p /tmp/dist/windows
+          cd flclash_src/core
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build \
+            -trimpath \
+            -tags=with_gvisor \
+            -ldflags="-w -s -X=github.com/metacubex/mihomo/constant.Version=${CORE_VER}-bitboo" \
+            -o /tmp/dist/windows/FlClashCore.exe \
+            ./cmd/core
+          cd "$GITHUB_WORKSPACE"
+          curl -fSL -o /tmp/win_orig.zip "https://github.com/chen08209/FlClash/releases/download/${TAG}/FlClash-${VER}-windows-amd64-portable.zip"
+          python3 patch/repack_win.py /tmp/win_orig.zip /tmp/dist/windows/FlClashCore.exe "/tmp/dist/windows/FlClash-${VER}-bitboo-windows-amd64-portable.zip"
+          ls -lh /tmp/dist/windows/
+
+      - name: Build Android arm64 libclash.so & Repack Signed APK
+        if: inputs.build_targets != 'windows'
+        env:
+          ANDROID_NDK_HOME: ${{ steps.ndk.outputs.ndk-path }}
+        run: |
+          TAG="${{ inputs.flclash_tag }}"
+          VER="${{ steps.meta.outputs.ver }}"
+          CORE_VER="${{ steps.meta.outputs.core_ver }}"
+          mkdir -p /tmp/gobin /tmp/dist/android
+          cd flclash_src/core
+          go build -o /tmp/gobin/ golang.org/x/mobile/cmd/gomobile golang.org/x/mobile/cmd/gobind
+          export PATH="/tmp/gobin:$JAVA_HOME/bin:$PATH"
+          GODEBUG_VAL=$(go list -f '{{.DefaultGODEBUG}}' ./cmd/core)
+          gomobile bind \
+            -trimpath \
+            -target=android/arm64 \
+            -androidapi=24 \
+            -javapkg=com.follow.clash.core \
+            -tags=with_gvisor \
+            -ldflags="-w -s -X=github.com/metacubex/mihomo/constant.Version=${CORE_VER}-bitboo -X=runtime.godebugDefault=${GODEBUG_VAL}" \
+            -o /tmp/core.aar \
+            ./mobile
+          unzip -j /tmp/core.aar jni/arm64-v8a/libgojni.so -d /tmp/dist/android
+          mv /tmp/dist/android/libgojni.so /tmp/dist/android/libclash.so
+          cd "$GITHUB_WORKSPACE"
+          curl -fSL -o /tmp/orig.apk "https://github.com/chen08209/FlClash/releases/download/${TAG}/FlClash-${VER}-android-arm64.apk"
+          python3 patch/repack_apk.py /tmp/orig.apk /tmp/dist/android/libclash.so /tmp/unsigned.apk
+          BUILD_TOOLS=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+          "$BUILD_TOOLS/zipalign" -f -p 4 /tmp/unsigned.apk /tmp/aligned.apk
+          keytool -genkeypair -v \
+            -keystore /tmp/bitboo.jks -storepass bitboo123 -keypass bitboo123 \
+            -alias bitboo -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=FlClashBitBoo, OU=Dev, O=Local, L=CN, ST=CN, C=CN"
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks /tmp/bitboo.jks --ks-pass pass:bitboo123 --key-pass pass:bitboo123 --ks-key-alias bitboo \
+            --out "/tmp/dist/android/FlClash-${VER}-bitboo-arm64.apk" \
+            /tmp/aligned.apk
+          "$BUILD_TOOLS/apksigner" verify --verbose "/tmp/dist/android/FlClash-${VER}-bitboo-arm64.apk"
+          ls -lh /tmp/dist/android/
+
+      - name: Upload Built Binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: flclash-bitboo-cores
+          path: /tmp/dist/
+          retention-days: 7
+
+  build_windows_installer:
+    needs: build_cores
+    if: inputs.build_targets != 'android'
+    runs-on: windows-latest
+    steps:
+      - name: Download Windows Portable Package
+        uses: actions/download-artifact@v4
+        with:
+          name: flclash-bitboo-cores
+          path: dist
+
+      - name: Build Windows Setup Installer (.exe) via Inno Setup
+        shell: pwsh
+        run: |
+          $ver = "${{ needs.build_cores.outputs.ver }}"
+          $zipPath = "dist\windows\FlClash-$ver-bitboo-windows-amd64-portable.zip"
+          Expand-Archive -Path $zipPath -DestinationPath "unpack" -Force
+          # Locate directory containing FlClash.exe
+          $exeFile = Get-ChildItem -Path "unpack" -Filter "FlClash.exe" -Recurse | Select-Object -First 1
+          if (-not $exeFile) { throw "FlClash.exe not found in portable zip" }
+          $srcDir = $exeFile.Directory.FullName
+          Write-Host "Packaging setup.exe from $srcDir"
+
+          $iss = @"
+          [Setup]
+          AppId={{7B6F1F8E-2D9A-4E81-A8C3-F1C1A5B8B100}
+          AppName=FlClash
+          AppVersion=$ver-bitboo
+          AppPublisher=FlClash-BitBoo
+          DefaultDirName={autopf}\FlClash
+          DefaultGroupName=FlClash
+          OutputDir=dist\installer
+          OutputBaseFilename=FlClash-$ver-bitboo-windows-amd64-setup
+          Compression=lzma2
+          SolidCompression=yes
+          ArchitecturesInstallIn64BitMode=x64compatible
+          PrivilegesRequired=lowest
+          PrivilegesRequiredOverridesAllowed=dialog
+          WizardStyle=modern
+
+          [Languages]
+          Name: "english"; MessagesFile: "compiler:Default.isl"
+
+          [Tasks]
+          Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
+
+          [Files]
+          Source: "$srcDir\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+          [Icons]
+          Name: "{group}\FlClash"; Filename: "{app}\FlClash.exe"
+          Name: "{autodesktop}\FlClash"; Filename: "{app}\FlClash.exe"; Tasks: desktopicon
+
+          [Run]
+          Filename: "{app}\FlClash.exe"; Description: "{cm:LaunchProgram,FlClash}"; Flags: nowait postinstall skipifsilent
+          "@
+          Set-Content -Path "flclash_setup.iss" -Value $iss -Encoding UTF8
+          New-Item -ItemType Directory -Force -Path "dist\installer" | Out-Null
+          iscc flclash_setup.iss
+          Get-ChildItem "dist\installer"
+
+      - name: Upload Windows Setup Installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: flclash-bitboo-win-installer
+          path: dist/installer/*.exe
+          retention-days: 7
+
+  publish_release:
+    needs: [build_cores, build_windows_installer]
+    if: always() && inputs.publish_release && needs.build_cores.result == 'success' && (needs.build_windows_installer.result == 'success' || needs.build_windows_installer.result == 'skipped')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download All Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release_assets
+
+      - name: Flatten Assets & Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VER="${{ needs.build_cores.outputs.ver }}"
+          REL_TAG="v${VER}-bitboo"
+          mkdir -p flat
+          find release_assets -type f \( -name "*.apk" -o -name "*.exe" -o -name "*.zip" -o -name "libclash.so" -o -name "manifest.json" \) -exec cp {} flat/ \;
+          ls -lh flat/
+          if gh release view "$REL_TAG" >/dev/null 2>&1; then
+            gh release upload "$REL_TAG" flat/* --clobber
+          else
+            gh release create "$REL_TAG" flat/* \
+              --title "FlClash ${REL_TAG} (BitBoo VLESS+XHTTP bpsk-v2)" \
+              --notes "Patched FlClash ${VER} with native BitBoo VLESS+XHTTP \`bpsk-v2\` (\`x-bt-sig\`) support."
+          fi
