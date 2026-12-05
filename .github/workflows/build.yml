@@ -234,10 +234,10 @@ jobs:
           mkdir -p flat
           find release_assets -type f \( -name "*.apk" -o -name "*.exe" -o -name "*.zip" -o -name "libclash.so" -o -name "manifest.json" \) -exec cp {} flat/ \;
           ls -lh flat/
-          if gh release view "$REL_TAG" >/dev/null 2>&1; then
-            gh release upload "$REL_TAG" flat/* --clobber
+          if gh release view "$REL_TAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "$REL_TAG" -R "${{ github.repository }}" flat/* --clobber
           else
-            gh release create "$REL_TAG" flat/* \
+            gh release create "$REL_TAG" -R "${{ github.repository }}" flat/* \
               --title "FlClash ${REL_TAG} (BitBoo VLESS+XHTTP bpsk-v2)" \
               --notes "Patched FlClash ${VER} with native BitBoo VLESS+XHTTP \`bpsk-v2\` (\`x-bt-sig\`) support."
           fi
